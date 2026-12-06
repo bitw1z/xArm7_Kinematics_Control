@@ -17,11 +17,11 @@ class Robot_Computator():
         self.DoF = 7
         self.transform = []
         self.H_ee_tip = None
-        self.H_base_tip = None
         self.plane = None
         self.p1_pose = None
         self.p2_pose = None
         self.p5_pose = None
+        self.p1_q = None
     
     def _rotation_matrix_x(self, theta):
         return np.array([[1, 0, 0, 0], 
@@ -110,7 +110,6 @@ class Robot_Computator():
             
             
             error = np.concatenate((pos_error, rot_error))
-            # print(np.linalg.norm(error))
 
             if np.linalg.norm(error) < tolerance:
                 return q_current
@@ -253,8 +252,7 @@ class Robot_Computator():
         distance = np.linalg.norm(goal_position-tip_start_position)
 
         num_steps = int(distance / step_dist)
-        num_steps = max(num_steps, 500)
-        print("num_steps:", num_steps)
+        num_steps = max(num_steps, 250)
 
         linear_traj = np.linspace(tip_start_position, goal_position, num_steps)
 
@@ -282,49 +280,16 @@ class Robot_Computator():
             q_current = robot.joint_values
             q = robot_computator.inverse_kinematics(q_current, desired_ee_pose)
 
-            max_joint_movement = 0.01
-            if i < 0:
-                max_joint_dist = np.max(np.abs(full_trajectory[i-1] - q))
-                if  max_joint_dist > max_joint_movement:
-                    num_additional_steps = int(max(max_joint_dist // max_joint_movement, 5))
-                    new_linear_traj = np.linspace(linear_traj[i-1], linear_traj[i], num_additional_steps)
-                    new_rotation_traj = np.array(self.slerp(rotation_traj[i-1], rotation_traj[1], num_additional_steps))
-                    for (new_linear, new_rot) in zip(new_linear_traj, new_rotation_traj):
-                        desired_tip_pose[:3,:3] = new_rot
-                        desired_tip_pose[:3,3] = new_linear
-            
-                        R_ee_tip = H_ee_tip[:3, :3]
-                        R_base_ee = desired_tip_pose[:3,:3] @ R_ee_tip.T 
-            
-                        t_ee_tip = H_ee_tip[:3, 3]
-                        p_base_ee = desired_tip_pose[:3, 3] - R_base_ee @ t_ee_tip  
-                        
-                        desired_ee_pose = np.eye(4)
-                        desired_ee_pose[:3, :3] = R_base_ee
-                        desired_ee_pose[:3, 3] = p_base_ee
-            
-                        q_current = robot.joint_values
-                        q = robot_computator.inverse_kinematics(q_current, desired_ee_pose)
-                        full_trajectory.append(q)
-                        print(len(full_trajectory))
-
-                    continue
             full_trajectory.append(q)
-
-
-        old_steps = num_steps
-        num_steps = len(full_trajectory)
-        print(f"num steps: {num_steps}")
-        print(f"num additional steps {num_steps - old_steps}")
 
         waits = np.ones(num_steps)
         min_time = 0.01
         waits = waits * min_time
-        ramp_steps = num_steps // 3
+        ramp_steps = num_steps // 5
         for i in range(ramp_steps):
-            waits[i] = -(2*min_time)*(i / (ramp_steps-1)) + min_time*3
+            waits[i] = -(4*min_time)*(i / (ramp_steps-1)) + min_time*5
         for i in range(ramp_steps):
-            waits[-(i+1)] = -(2*min_time)*(i / (ramp_steps-1)) + min_time*3
+            waits[-(i+1)] = -(4*min_time)*(i / (ramp_steps-1)) + min_time*5
         
         for i in range(num_steps):
             target_wait = waits[i]
@@ -349,12 +314,20 @@ def task1(robot, robot_computator):
     robot.set_joint_targets([0, 0, 0, 0, 0, 0, 0]) # home pose
     q_current = robot.joint_values
     start_pose = robot_computator.forward_kinematics(q_current)[:3, 3]
+
+    # pre grasp pose
     saved_pose_q = np.array([0.027495, 0.226465, 0.070983, 0.349805, 0.038457, 0.141063, 0.033092])
     robot.set_joint_targets(saved_pose_q)
 
-    num_steps = 10
-    dt = 1.0 / num_steps
+    #modify pre grasp pose to fit work station camera
+    q_current = robot.joint_values 
+    current_pose = robot_computator.forward_kinematics(q_current)
+    pre_grasp_H = current_pose.copy()
+    pre_grasp_H[0,3] += 0.1 # move 10cm forward on the x axis
+    pre_grasp_q = robot_computator.inverse_kinematics(q_current, pre_grasp_H)        
+    robot.set_joint_targets(pre_grasp_q)
 
+    # move downards to grab lightsaber
     q_current = robot.joint_values 
     current_pose = robot_computator.forward_kinematics(q_current)
     desired_ee_pose = current_pose.copy()
@@ -364,33 +337,46 @@ def task1(robot, robot_computator):
 
     robot.grip(0.24, speed=0.2)
 
-    robot.set_joint_targets(q_current)
+    # move up to put lightsaber in camera's vision
+    post_grasp_H = current_pose.copy()
+    post_grasp_H[2,3] += 0.3
+    q_current = robot.joint_values 
+    post_grasp_q = robot_computator.inverse_kinematics(q_current, post_grasp_H)        
+    robot.set_joint_targets(post_grasp_q)
 
 def task2(robot, robot_computator, detector):
-    input("Enter to find plane")
-    # a,b,c,d = robot_computator.find_plane(detector, "red")
-    a, b, c, d = 0.9162380139628242, -0.033182308888383534, 0.3992578567120446, -0.6641220179810027
-    print(a, b, c, d)
+    # find end effector to tip transform
     H_ee_tip, H_base_tip = robot_computator.find_ee_tip_transform(robot, detector, COLOR)
     robot_computator.H_ee_tip = H_ee_tip
+
+
+    # move to home pose to make space for plane lightsaber
+    robot.set_joint_targets([0, 0, 0, 0, 0, 0, 0])
+    input("Enter to find plane")
+    a,b,c,d = robot_computator.find_plane(detector, "red")
+    # saved plane for testing
+    # a, b, c, d = 0.9162380139628242, -0.033182308888383534, 0.3992578567120446, -0.6641220179810027
     robot_computator.plane = [a, b, c, d]
 
 def task3(robot, robot_computator, detector):
-    for i in range(1):
-        robot.set_joint_targets([-0.037195, -0.303784, 0.072366, 0.253406, -0.078758, 0.467327, 0.153948])
+    for i in range(2):
+        # move to home to make space for plane lightsaber
+        robot.set_joint_targets([0, 0, 0, 0, 0, 0, 0])
 
         if i == 0:
             a,b,c,d = robot_computator.plane
         else:
             input("Press enter to find 2nd plane")
             a,b,c,d = robot_computator.find_plane(detector, "red")
+
+        # midpoint of the workspace
+        # project this point onto planes to find safe plane point
         safe_point = np.array([0.38951388, -0.00207761, 0.1317713]) 
         normal = np.array([a, b, c])
-        
         plane_ctr_pt = robot_computator.project_onto_plane(safe_point, normal, d)
 
+        # find two point on the plane near the safe point
         plane_distance = 0.03
-        
         vec_on_plane = np.array([-b, a, 0])
         vec_on_plane = vec_on_plane / np.linalg.norm(vec_on_plane)
         v1 = vec_on_plane * plane_distance
@@ -413,6 +399,7 @@ def task3(robot, robot_computator, detector):
 
 
         # calculate rotation for minimum end effector motion
+        # light saber z axis points at the first plane point
         current_q = robot.joint_values
         robot_computator.forward_kinematics(current_q)
         ee_position = robot_computator.transform[-1][:3, 3]
@@ -442,8 +429,9 @@ def task3(robot, robot_computator, detector):
                             [ls_x[2], ls_y[2], ls_z[2], p2_z],
                             [0, 0, 0, 1]]) 
 
-        # move between two points on the planen
+        # move between two points on the plane
         robot_computator.ramped_trajectory(robot, robot_computator, p1_pose, COLOR)
+        robot_computator.p1_q = robot.joint_values
         robot_computator.ramped_trajectory(robot, robot_computator, p2_pose, COLOR)
         robot_computator.ramped_trajectory(robot, robot_computator, p1_pose, COLOR)
 
@@ -451,42 +439,12 @@ def task3(robot, robot_computator, detector):
         robot_computator.p2_pose = p2_pose
 
 def task4(robot, robot_computator):
-    p1_pose = np.array([[-0.50250568,  0.00872014,  0.86452993,  0.62383254],
-                        [ 0.07000283, -0.99625563,  0.05073775,  0.01945602],
-                        [ 0.86173525,  0.08601555,  0.50001368,  0.23340435],
-                        [ 0.,          0.,          0.,          1.        ]])    
-    
-    z_axis_safe_pose = np.array([[-0.07540962, -0.0579104 ,  0.99546963,  0.79557285],
-                                [-0.00469454, -0.9982805 , -0.05842954 ,-0.01112541],
-                                [ 0.99714159, -0.00907942 , 0.07500809,  0.25786897],
-                                [ 0.0,          0.,          0.,          1.        ]])
-
-    p1_z_axis = p1_pose.copy()
-    p1_z_axis[:3,:3] = z_axis_safe_pose[:3, :3]
-
     def Rz(degrees):
         theta = np.deg2rad(degrees)
         c, s = np.cos(theta), np.sin(theta)
         return np.array([[c, -s, 0],
                             [s, c, 0],
                             [0, 0, 1]])
-
-
-    rotated1 = p1_z_axis.copy()
-    rotated1[:3,:3] = rotated1[:3,:3] @ Rz(45) # CCW 25 degrees     
-
-    robot.set_joint_targets([-2.014102, -0.053174, 1.598908, 1.155878, 0.06623, 1.060117, 0.022538])
-   
-
-    robot_computator.ramped_trajectory(robot, robot_computator, z_axis_safe_pose, COLOR)
-    print("after z pose")
-
-    # robot_computator.ramped_trajectory(robot, robot_computator, p3_pose, COLOR)
-    robot_computator.ramped_trajectory(robot, robot_computator, p1_z_axis, COLOR)
-    print("after p1")
-
-    robot_computator.ramped_trajectory(robot, robot_computator, rotated1, COLOR)
-    print("after rotated1")
 
     def Ry(degrees):
             theta = np.deg2rad(degrees)
@@ -502,32 +460,44 @@ def task4(robot, robot_computator):
                                     [0, c, -s],
                                     [0, s, c]])
 
+    # safe pose for consistent rotation around the lightsaber z axis    
+    z_axis_safe_pose = np.array([[-0.07540962, -0.0579104 ,  0.99546963,  0.79557285],
+                                [-0.00469454, -0.9982805 , -0.05842954 ,-0.01112541],
+                                [ 0.99714159, -0.00907942 , 0.07500809,  0.25786897],
+                                [ 0.0,          0.,          0.,          1.        ]])
 
-    # robot.set_joint_targets([-0.366698, -0.154901, 0.262853, 0.388013, 0.319829, 0.408139, -0.302674])
+    
+
+    rotated1 = z_axis_safe_pose.copy()
+    rotated1[:3,:3] = rotated1[:3,:3] @ Rz(25) # CCW 25 degrees     
+
+    # use set joint targets to avoid inverse kinematic issues while moving to safe z axis pose 
+    # same light saber position as z axis safe pose but hard coded joint configuration   
+    robot.set_joint_targets([-0.278703, -0.000128, 0.245481, 1.107154, 0.01311, 0.97574, -0.071313])
+   
+    # rotate around light saber z axis
+    robot_computator.ramped_trajectory(robot, robot_computator, rotated1, COLOR)
+    print("after rotated1")
+
+    # go back to pre rotation positon
+    robot_computator.ramped_trajectory(robot, robot_computator, z_axis_safe_pose, COLOR)
+    print("after z pose 2")
+
+    # coded safe xy pose 
     safe_xy_pose = np.array([[-0.04110018, -0.09481138,  0.99464646,  0.74742581],
                             [-0.07931964, -0.99203614, -0.09784016, -0.07733102],
-                            [ 0.99600159, -0.08291625 , 0.03325246,  0.03922374],
+                            [ 0.99600159, -0.08291625 , 0.03325246,  0.23922374],
                             [ 0.         , 0.         , 0.        ,  1.        ]])
-
-    # current_q = robot.joint_values
-    # robot_computator.forward_kinematics(current_q)
-    # current_pose = robot_computator.forward_kinematics(current_q)
-    # H_base_tip = current_pose @ robot_computator.H_ee_tip
-
-
-    p1_xy_axis = p1_pose.copy()
-    p1_xy_axis[:3,:3] = safe_xy_pose[:3, :3]
     
-    xy_rotation_left = p1_xy_axis.copy()
-    xy_rotation_right = p1_xy_axis.copy()
+    xy_rotation_left = safe_xy_pose.copy()
+    xy_rotation_right = safe_xy_pose.copy()
     theta_right = 15
     theta_left = 15
     xy_rotation_right[:3,:3] = xy_rotation_right[:3,:3] @ Rx(-theta_right) @ Ry(-theta_right)
     xy_rotation_left[:3,:3] = xy_rotation_left[:3,:3] @ Rx(theta_left) @ Ry(theta_left)
 
-    robot_computator.ramped_trajectory(robot, robot_computator, p1_xy_axis, COLOR)
-    print("after xy rotation right")
-
+    robot_computator.ramped_trajectory(robot, robot_computator, safe_xy_pose, COLOR)
+    print("after xy safe pose motion")
 
     robot_computator.ramped_trajectory(robot, robot_computator, xy_rotation_right, COLOR)
     print("after xy rotation right")
@@ -535,29 +505,33 @@ def task4(robot, robot_computator):
     robot_computator.ramped_trajectory(robot, robot_computator, xy_rotation_left, COLOR)
     print("after xy rotation left")
 
-
-    # current_q = robot.joint_values
-    # robot_computator.forward_kinematics(current_q)
-    # current_pose = robot_computator.forward_kinematics(current_q)
-    # H_base_tip = current_pose @ robot_computator.H_ee_tip
     
-
 def task5(robot, robot_computator):
+    # transform for light saber frame stab motion
     transform_by_z = np.array([[1, 0, 0, 0],
                                 [0, 1, 0, 0], 
-                                [0, 0, 1, 0.05],
+                                [0, 0, 1, 0.1],
                                 [0, 0, 0, 1]])
 
+    # calculate both stab poses for the light saber
     p4_pose = robot_computator.p1_pose @ transform_by_z 
     p5_pose = robot_computator.p2_pose @ transform_by_z
 
+    p1_q = robot_computator.inverse_kinematics(robot.joint_values, robot_computator.p1_pose)
+    robot.set_joint_targets([0,0,0,0,0,0,0])
+    robot.set_joint_targets(robot_computator.p1_q)
+
     robot_computator.ramped_trajectory(robot, robot_computator, p4_pose, COLOR)
+    robot.set_joint_targets(robot_computator.p1_q)
+
     robot_computator.ramped_trajectory(robot, robot_computator, robot_computator.p2_pose, COLOR)
     robot_computator.ramped_trajectory(robot, robot_computator, p5_pose, COLOR)
+    robot_computator.ramped_trajectory(robot, robot_computator, robot_computator.p2_pose, COLOR)
 
     robot_computator.p5_pose = p5_pose
 
 def task6(robot, robot_computator, detector): 
+    # find the midpoint for the TA's lightsaber
     def two_pts_average(detector):
             state = detector.query("red")
             while state is None:
@@ -567,20 +541,37 @@ def task6(robot, robot_computator, detector):
             average = (x1 + x2) / 2
             return average
         
-    input("Task 6: Enter to continue to parry")
-    avg_pts = two_pts_average(detector)
+    for i in range(2):
+        input("Task 6: Enter to continue to parry") 
+        avg_pts = two_pts_average(detector)
 
-    mid_to_tip = np.array([[1, 0, 0, 0],
-                           [0, 1, 0, 0],
-                           [0, 0, 1, 0.1],
-                           [0, 0, 0, 1]])
-    avg_H = np.eye(4)
-    avg_H[:3, :3] = robot_computator.p5_pose[:3, :3]
-    avg_H[:3, 3] = avg_pts
-    parry_pose = avg_H @ mid_to_tip
-    robot_computator.ramped_trajectory(robot, robot_computator, parry_pose, COLOR)
+        #transform from lightsaber middle to tip
+        mid_to_tip = np.array([[1, 0, 0, 0],
+                            [0, 1, 0, 0],
+                            [0, 0, 1, 0.1],
+                            [0, 0, 0, 1]])
+        avg_H = np.eye(4)
+        avg_H[:3, :3] = robot_computator.p5_pose[:3, :3]
+  
+        # find the vector from current lightsaber mid point to TA midpoint
+        # calculate pose that touches TA lighsaber without moving too far through it
+        current_midpoint = robot_computator.p5_pose @ np.linalg.inv(mid_to_tip)
+        direction = avg_pts - current_midpoint[:3, 3]
+        direction = direction / np.linalg.norm(direction)
+        # stop 3 cm away from TA lightsaber
+        reduced_xyz = avg_pts - 0.03 * direction
+        avg_H[:3, 3] = reduced_xyz
+        parry_pose = avg_H @ mid_to_tip
+        ee_parry_pose = parry_pose @ np.linalg.inv(robot_computator.H_ee_tip)
+        parry_q = robot_computator.inverse_kinematics(robot.joint_values, ee_parry_pose)
+
+        robot.set_joint_targets(parry_q)
+
+
+        # robot_computator.ramped_trajectory(robot, robot_computator, parry_pose, COLOR)
 
 def task7(robot):
+    # hard coded flourish joint values
     star_qs =[[ 3.420695,  0.092704, -3.467123,  0.461061, -0.102873,  0.507527, -0.217582],
               [ 3.418768,  0.411513, -3.543923,  0.396854, -0.10307,  -0.016176,  0.026743],
               [ 3.418699, -0.258737, -3.580434,  0.571845, -0.103049,  0.152892,  0.269965],
@@ -588,12 +579,13 @@ def task7(robot):
               [ 3.416309,  0.040336, -3.733078,  0.5463,   -0.28351,  -0.156932,  0.682476], 
               [ 3.420695,  0.092704, -3.467123,  0.461061, -0.102873,  0.507527, -0.217582]]
 
+    # interpolation between each joint value for smooth motion
     q_stream = np.array([star_qs[0]])
     for i in range(len(star_qs)-1):
         qs = np.linspace(star_qs[i], star_qs[i+1], 100)
         q_stream = np.concatenate((q_stream, qs))
     
-    import time 
+    input("Task 7: Enter to continue flourish")
     robot.set_joint_targets(star_qs[0])
     for joint in q_stream: 
         robot.servo_joints(joint)
@@ -609,13 +601,23 @@ def main():
     with Robot() as robot:
         robot.register_visualizer(detector)
         
-        # task1(robot, robot_computator)
+        print("task 1")
+        task1(robot, robot_computator)
+        print("task 2")
         task2(robot, robot_computator, detector)
-        # task3(robot, robot_computator, detector)
+        print("task 3")
+        task3(robot, robot_computator, detector)
+        print("task 4")
         task4(robot, robot_computator)
-        # task5(robot, robot_computator)
-        # task6(robot, robot_computator, detector)
-        # task7(robot)
+        print("task 5")
+        task5(robot, robot_computator)
+        print("task 6")
+        task6(robot, robot_computator, detector)
+        print("task 7")
+        task7(robot)
+
+        # end at home pose
+        robot.set_joint_targets([0,0,0,0,0,0,0])
 
 if __name__ == "__main__":
     main()
