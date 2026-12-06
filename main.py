@@ -251,44 +251,25 @@ class Robot_Computator():
 
         step_dist = 0.001
         distance = np.linalg.norm(goal_position-tip_start_position)
+
         num_steps = int(distance / step_dist)
-        num_steps = max(num_steps, 120)
+        num_steps = max(num_steps, 500)
         print("num_steps:", num_steps)
 
         linear_traj = np.linspace(tip_start_position, goal_position, num_steps)
 
-        waits = np.ones(linear_traj.shape[0])
-        min_time = 0.01
-        waits = waits * min_time
-        ramp_steps = num_steps // 3
-        for i in range(ramp_steps):
-            waits[i] = -(2*min_time)*(i / (ramp_steps-1)) + min_time*5
-        for i in range(ramp_steps):
-            waits[-(i+1)] = -(2*min_time)*(i / (ramp_steps-1)) + min_time*5
-
         goal_rot = goal_pose[:3, :3]
-        # R_start = Rotation.from_matrix(tip_start_rotation)
-        # R_end = Rotation.from_matrix(goal_rot)
-        # slerp = Slerp([0.0, 1.0], Rotation.concatenate([R_start, R_end]))
-        # rotation_traj = slerp(np.linspace(0.0, 1.0, num_steps))
-        # rotation_traj = rotation_traj.as_matrix()
         rotation_traj = np.array(self.slerp(tip_start_rotation, goal_rot, num_steps))
 
         full_trajectory = []
 
         # command the positions
         for i in range(num_steps):
-            print(f"step num {i}")
-
-            target_xyz = linear_traj[i]
-            target_wait = waits[i]
-
             desired_tip_pose = np.eye(4)
             desired_tip_pose[:3,:3] = rotation_traj[i]
             desired_tip_pose[:3,3] = linear_traj[i]
 
             R_ee_tip = H_ee_tip[:3, :3]
-            R_base_tip = H_base_tip[:3, :3]
             R_base_ee = desired_tip_pose[:3,:3] @ R_ee_tip.T 
 
             t_ee_tip = H_ee_tip[:3, 3]
@@ -300,12 +281,55 @@ class Robot_Computator():
 
             q_current = robot.joint_values
             q = robot_computator.inverse_kinematics(q_current, desired_ee_pose)
+
+            max_joint_movement = 0.01
+            if i < 0:
+                max_joint_dist = np.max(np.abs(full_trajectory[i-1] - q))
+                if  max_joint_dist > max_joint_movement:
+                    num_additional_steps = int(max(max_joint_dist // max_joint_movement, 5))
+                    new_linear_traj = np.linspace(linear_traj[i-1], linear_traj[i], num_additional_steps)
+                    new_rotation_traj = np.array(self.slerp(rotation_traj[i-1], rotation_traj[1], num_additional_steps))
+                    for (new_linear, new_rot) in zip(new_linear_traj, new_rotation_traj):
+                        desired_tip_pose[:3,:3] = new_rot
+                        desired_tip_pose[:3,3] = new_linear
+            
+                        R_ee_tip = H_ee_tip[:3, :3]
+                        R_base_ee = desired_tip_pose[:3,:3] @ R_ee_tip.T 
+            
+                        t_ee_tip = H_ee_tip[:3, 3]
+                        p_base_ee = desired_tip_pose[:3, 3] - R_base_ee @ t_ee_tip  
+                        
+                        desired_ee_pose = np.eye(4)
+                        desired_ee_pose[:3, :3] = R_base_ee
+                        desired_ee_pose[:3, 3] = p_base_ee
+            
+                        q_current = robot.joint_values
+                        q = robot_computator.inverse_kinematics(q_current, desired_ee_pose)
+                        full_trajectory.append(q)
+                        print(len(full_trajectory))
+
+                    continue
             full_trajectory.append(q)
+
+
+        old_steps = num_steps
+        num_steps = len(full_trajectory)
+        print(f"num steps: {num_steps}")
+        print(f"num additional steps {num_steps - old_steps}")
+
+        waits = np.ones(num_steps)
+        min_time = 0.01
+        waits = waits * min_time
+        ramp_steps = num_steps // 3
+        for i in range(ramp_steps):
+            waits[i] = -(2*min_time)*(i / (ramp_steps-1)) + min_time*3
+        for i in range(ramp_steps):
+            waits[-(i+1)] = -(2*min_time)*(i / (ramp_steps-1)) + min_time*3
         
         for i in range(num_steps):
             target_wait = waits[i]
             q = full_trajectory[i]
-            robot.servo_joints(q)
+            robot.servo_joints(q, velocities=[1, 1, 1, 1, 1, 1, 1])
             time.sleep(target_wait)
 
     def project_onto_plane(self, point, normal, d):
@@ -338,7 +362,7 @@ def task1(robot, robot_computator):
     desired_q = robot_computator.inverse_kinematics(q_current, desired_ee_pose)        
     robot.set_joint_targets(desired_q)
 
-    robot.grip(0.26, speed=0.2)
+    robot.grip(0.24, speed=0.2)
 
     robot.set_joint_targets(q_current)
 
@@ -430,27 +454,93 @@ def task4(robot, robot_computator):
     p1_pose = np.array([[-0.50250568,  0.00872014,  0.86452993,  0.62383254],
                         [ 0.07000283, -0.99625563,  0.05073775,  0.01945602],
                         [ 0.86173525,  0.08601555,  0.50001368,  0.23340435],
-                        [ 0.,          0.,          0.,          1.        ]])
-    robot_computator.p1_pose = p1_pose 
-    p3_pose = robot_computator.p1_pose.copy()
+                        [ 0.,          0.,          0.,          1.        ]])    
+    
+    z_axis_safe_pose = np.array([[-0.07540962, -0.0579104 ,  0.99546963,  0.79557285],
+                                [-0.00469454, -0.9982805 , -0.05842954 ,-0.01112541],
+                                [ 0.99714159, -0.00907942 , 0.07500809,  0.25786897],
+                                [ 0.0,          0.,          0.,          1.        ]])
+
+    p1_z_axis = p1_pose.copy()
+    p1_z_axis[:3,:3] = z_axis_safe_pose[:3, :3]
+
     def Rz(degrees):
         theta = np.deg2rad(degrees)
         c, s = np.cos(theta), np.sin(theta)
         return np.array([[c, -s, 0],
-                         [s, c, 0],
-                         [0, 0, 1]])
-    R_start = p3_pose[:3, :3] @ Rz(5) # CCW 25 degrees
-    R_end = p3_pose[:3, :3] @ Rz(-5) # CCW 25 degrees
-    p3_pose[:3, :3] = R_start
-    p7_pose = p3_pose.copy()
-    p7_pose[:3, :3] = R_end   
+                            [s, c, 0],
+                            [0, 0, 1]])
 
-    #  robot_computator.ramped_trajectory(robot, robot_computator, robot_computator.p1_pose, COLOR)
-    print("after p1")
+
+    rotated1 = p1_z_axis.copy()
+    rotated1[:3,:3] = rotated1[:3,:3] @ Rz(45) # CCW 25 degrees     
+
+    robot.set_joint_targets([-2.014102, -0.053174, 1.598908, 1.155878, 0.06623, 1.060117, 0.022538])
+   
+
+    robot_computator.ramped_trajectory(robot, robot_computator, z_axis_safe_pose, COLOR)
+    print("after z pose")
 
     # robot_computator.ramped_trajectory(robot, robot_computator, p3_pose, COLOR)
-    robot_computator.ramped_trajectory(robot, robot_computator, p7_pose, COLOR)
-    print("after rotation")
+    robot_computator.ramped_trajectory(robot, robot_computator, p1_z_axis, COLOR)
+    print("after p1")
+
+    robot_computator.ramped_trajectory(robot, robot_computator, rotated1, COLOR)
+    print("after rotated1")
+
+    def Ry(degrees):
+            theta = np.deg2rad(degrees)
+            c, s = np.cos(theta), np.sin(theta)
+            return np.array([[c, 0, s],
+                                [0, 1, 0],
+                                [-s, 0, c]])
+
+    def Rx(degrees):
+                theta = np.deg2rad(degrees)
+                c, s = np.cos(theta), np.sin(theta)
+                return np.array([[1, 0, 0],
+                                    [0, c, -s],
+                                    [0, s, c]])
+
+
+    # robot.set_joint_targets([-0.366698, -0.154901, 0.262853, 0.388013, 0.319829, 0.408139, -0.302674])
+    safe_xy_pose = np.array([[-0.04110018, -0.09481138,  0.99464646,  0.74742581],
+                            [-0.07931964, -0.99203614, -0.09784016, -0.07733102],
+                            [ 0.99600159, -0.08291625 , 0.03325246,  0.03922374],
+                            [ 0.         , 0.         , 0.        ,  1.        ]])
+
+    # current_q = robot.joint_values
+    # robot_computator.forward_kinematics(current_q)
+    # current_pose = robot_computator.forward_kinematics(current_q)
+    # H_base_tip = current_pose @ robot_computator.H_ee_tip
+
+
+    p1_xy_axis = p1_pose.copy()
+    p1_xy_axis[:3,:3] = safe_xy_pose[:3, :3]
+    
+    xy_rotation_left = p1_xy_axis.copy()
+    xy_rotation_right = p1_xy_axis.copy()
+    theta_right = 15
+    theta_left = 15
+    xy_rotation_right[:3,:3] = xy_rotation_right[:3,:3] @ Rx(-theta_right) @ Ry(-theta_right)
+    xy_rotation_left[:3,:3] = xy_rotation_left[:3,:3] @ Rx(theta_left) @ Ry(theta_left)
+
+    robot_computator.ramped_trajectory(robot, robot_computator, p1_xy_axis, COLOR)
+    print("after xy rotation right")
+
+
+    robot_computator.ramped_trajectory(robot, robot_computator, xy_rotation_right, COLOR)
+    print("after xy rotation right")
+
+    robot_computator.ramped_trajectory(robot, robot_computator, xy_rotation_left, COLOR)
+    print("after xy rotation left")
+
+
+    # current_q = robot.joint_values
+    # robot_computator.forward_kinematics(current_q)
+    # current_pose = robot_computator.forward_kinematics(current_q)
+    # H_base_tip = current_pose @ robot_computator.H_ee_tip
+    
 
 def task5(robot, robot_computator):
     transform_by_z = np.array([[1, 0, 0, 0],
@@ -521,7 +611,7 @@ def main():
         
         # task1(robot, robot_computator)
         task2(robot, robot_computator, detector)
-        task3(robot, robot_computator, detector)
+        # task3(robot, robot_computator, detector)
         task4(robot, robot_computator)
         # task5(robot, robot_computator)
         # task6(robot, robot_computator, detector)
