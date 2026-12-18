@@ -231,7 +231,7 @@ class Robot_Computator():
 
         return rotation_array
 
-    # this gives a ramped trajectory in 
+    # this gives a ramped trajectory
     def ramped_trajectory(self,robot, robot_computator, goal_pose, color):
         current_q = robot.joint_values
         self.forward_kinematics(current_q)
